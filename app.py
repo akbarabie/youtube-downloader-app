@@ -581,7 +581,7 @@ st.divider()
 st.markdown(
     """
     <div style="text-align:center;color:#888;font-size:.9rem;">
-        YouTube Downloader<br>Use responsibly and respect copyright.
+        YouTube Downloader . mas-porto.my.id<br>Use responsibly and respect copyright.
     </div>
     """,
     unsafe_allow_html=True,
