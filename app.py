@@ -8,6 +8,11 @@ import tempfile
 import streamlit as st
 import yt_dlp
 
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except ImportError:
+    ImpersonateTarget = None
+
 
 # =========================================================
 # PAGE CONFIG
@@ -66,14 +71,97 @@ for key, default in {
     "video_info": None,
     "downloaded_files": [],
     "download_errors": [],
+    "custom_proxy": "",
+    "cookie_file_path": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
 
 # =========================================================
-# HELPERS
+# HELPERS & YT-DLP ANTI-403 CONFIGURATION
 # =========================================================
+def get_secret(key: str, default: str = "") -> str:
+    """Membaca st.secrets dengan aman tanpa error saat dijalankan di localhost."""
+    try:
+        return str(st.secrets.get(key, default)).strip()
+    except Exception:
+        return default
+
+
+def resolve_proxy() -> str:
+    manual_proxy = st.session_state.get("custom_proxy", "").strip()
+    if manual_proxy:
+        return manual_proxy
+    return get_secret("RESIDENTIAL_PROXY_URL", "")
+
+
+def build_ydl_opts(
+    extra_opts: dict | None = None,
+    player_clients: list[str] | None = None,
+) -> dict:
+    clients = player_clients or ["mweb", "tv", "web"]
+    options = {
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 4,
+        "fragment_retries": 4,
+        "extractor_args": {
+            "youtube": {
+                "player_client": clients,
+            }
+        },
+        "http_headers": {
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+    }
+
+    if ImpersonateTarget is not None:
+        options["impersonate"] = ImpersonateTarget("chrome")
+
+    proxy_url = resolve_proxy()
+    if proxy_url:
+        options["proxy"] = proxy_url
+
+    cookie_path = st.session_state.get("cookie_file_path")
+    if cookie_path and os.path.isfile(cookie_path):
+        options["cookiefile"] = cookie_path
+
+    if extra_opts:
+        options.update(extra_opts)
+
+    return options
+
+
+def run_ydl_with_fallback(action_fn, base_extra_opts: dict | None = None):
+    """Mencoba primary client chain, lalu fallback otomatis jika terkena HTTP 403."""
+    client_chains = [
+        ["mweb", "tv", "web"],
+        ["tv_embedded", "android_vr", "web_safari"],
+    ]
+    last_error = None
+
+    for idx, clients in enumerate(client_chains):
+        opts = build_ydl_opts(extra_opts=base_extra_opts, player_clients=clients)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return action_fn(ydl)
+        except Exception as exc:
+            last_error = exc
+            err_str = str(exc).lower()
+            is_403_or_bot = any(
+                token in err_str
+                for token in ("403", "forbidden", "sign in", "bot", "unavailable")
+            )
+            if is_403_or_bot and idx < len(client_chains) - 1:
+                continue
+            raise
+
+    raise last_error
+
+
 def validate_youtube_url(url: str) -> bool:
     if not url:
         return False
@@ -121,14 +209,9 @@ def human_bytes(value) -> str:
 
 
 def get_video_info(url: str):
-    options = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 30,
-    }
-    with yt_dlp.YoutubeDL(options) as ydl:
-        return ydl.extract_info(url, download=False)
+    return run_ydl_with_fallback(
+        lambda ydl: ydl.extract_info(url, download=False)
+    )
 
 
 def show_status(placeholder, title: str, message: str, live: bool = True):
@@ -201,21 +284,22 @@ def download_full_video(url, quality, output_folder, filename):
     status_placeholder = st.empty()
     show_status(status_placeholder, "Menyiapkan download", "Menghubungi YouTube dan memilih format video.")
 
-    options = {
-        "format": f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]",
+    format_selector = (
+        f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={quality}]+bestaudio/"
+        f"best[height<={quality}]/best"
+    )
+    extra_opts = {
+        "format": format_selector,
         "outtmpl": os.path.join(output_folder, filename + ".%(ext)s"),
         "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
         "progress_hooks": [make_progress_hook(progress_bar, status_placeholder)],
-        "retries": 3,
-        "fragment_retries": 3,
-        "socket_timeout": 30,
     }
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.download([url])
+    run_ydl_with_fallback(
+        lambda ydl: ydl.download([url]),
+        base_extra_opts=extra_opts,
+    )
 
     result = find_output_file(output_folder, filename)
     if not result:
@@ -242,21 +326,22 @@ def download_source_video(url, quality, output_folder):
         "Video lengkap diunduh terlebih dahulu sebelum dipotong secara lokal.",
     )
 
-    options = {
-        "format": f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]",
+    format_selector = (
+        f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={quality}]+bestaudio/"
+        f"best[height<={quality}]/best"
+    )
+    extra_opts = {
+        "format": format_selector,
         "outtmpl": os.path.join(output_folder, "temporary_source.%(ext)s"),
         "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
         "progress_hooks": [make_progress_hook(progress_bar, status_placeholder)],
-        "retries": 3,
-        "fragment_retries": 3,
-        "socket_timeout": 30,
     }
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.download([url])
+    run_ydl_with_fallback(
+        lambda ydl: ydl.download([url]),
+        base_extra_opts=extra_opts,
+    )
 
     source = find_output_file(output_folder, "temporary_source")
     if not source:
@@ -306,7 +391,6 @@ def cut_local_video(source_file, start, end, output_file):
         output_file,
     ]
 
-    # Merge stderr into stdout to avoid a blocked stderr pipe.
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -383,6 +467,30 @@ st.divider()
 # =========================================================
 st.subheader("🔗 Link Video YouTube")
 url = st.text_input("Masukkan URL video", placeholder="https://www.youtube.com/watch?v=...")
+
+with st.expander("🛡️ Pengaturan Koneksi / Anti-403 (Opsional)", expanded=False):
+    st.caption(
+        "Jika server cloud terkena blokir IP (HTTP 403), masukkan URL Residential Proxy "
+        "atau atur RESIDENTIAL_PROXY_URL pada Streamlit Secrets."
+    )
+    proxy_input = st.text_input(
+        "Residential Proxy URL (opsional)",
+        value=st.session_state.custom_proxy,
+        placeholder="http://user:pass@host:port atau socks5://user:pass@host:port",
+        type="password",
+    )
+    st.session_state.custom_proxy = proxy_input
+
+    uploaded_cookies = st.file_uploader(
+        "Upload cookies.txt (format Netscape, opsional)",
+        type=["txt"],
+    )
+    if uploaded_cookies is not None:
+        cookie_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
+        cookie_tmp.write(uploaded_cookies.getvalue())
+        cookie_tmp.close()
+        st.session_state.cookie_file_path = cookie_tmp.name
+        st.caption("✅ File cookies.txt aktif untuk sesi ini.")
 
 if st.button("🔍 Periksa Video", use_container_width=True):
     if not validate_youtube_url(url):
@@ -512,7 +620,6 @@ if info:
                     st.session_state.download_errors.append(error_message)
                     st.error(f"❌ {label} gagal diunduh: {exc}")
 
-            # Remove temporary source after all custom clips have finished.
             for temporary_file in glob.glob(os.path.join(output_folder, "temporary_source.*")):
                 try:
                     os.remove(temporary_file)
