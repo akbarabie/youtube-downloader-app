@@ -1,17 +1,9 @@
 import os
 import re
-import glob
+import time
 import html
-import shutil
-import subprocess
-import tempfile
+import requests
 import streamlit as st
-import yt_dlp
-
-try:
-    from yt_dlp.networking.impersonate import ImpersonateTarget
-except ImportError:
-    ImpersonateTarget = None
 
 
 # =========================================================
@@ -69,97 +61,45 @@ st.markdown(
 # =========================================================
 for key, default in {
     "video_info": None,
-    "downloaded_files": [],
+    "downloaded_items": [],
     "download_errors": [],
-    "custom_proxy": "",
-    "cookie_file_path": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
 
 # =========================================================
-# HELPERS & YT-DLP ANTI-403 CONFIGURATION
+# WORKER API CLIENT HELPERS
 # =========================================================
 def get_secret(key: str, default: str = "") -> str:
-    """Membaca st.secrets dengan aman tanpa error saat dijalankan di localhost."""
     try:
         return str(st.secrets.get(key, default)).strip()
     except Exception:
         return default
 
 
-def resolve_proxy() -> str:
-    manual_proxy = st.session_state.get("custom_proxy", "").strip()
-    if manual_proxy:
-        return manual_proxy
-    return get_secret("RESIDENTIAL_PROXY_URL", "")
+def worker_config() -> tuple[str, dict]:
+    base_url = get_secret("WORKER_API_URL", "https://dl-api.mas-porto.my.id").rstrip("/")
+    api_key = get_secret("WORKER_API_KEY", "")
+    headers = {"X-API-Key": api_key}
+    return base_url, headers
 
 
-def build_ydl_opts(
-    extra_opts: dict | None = None,
-    player_clients: list[str] | None = None,
-) -> dict:
-    clients = player_clients or ["mweb", "tv", "web"]
-    options = {
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-        "retries": 4,
-        "fragment_retries": 4,
-        "extractor_args": {
-            "youtube": {
-                "player_client": clients,
-            }
-        },
-        "http_headers": {
-            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
-    }
-
-    if ImpersonateTarget is not None:
-        options["impersonate"] = ImpersonateTarget("chrome")
-
-    proxy_url = resolve_proxy()
-    if proxy_url:
-        options["proxy"] = proxy_url
-
-    cookie_path = st.session_state.get("cookie_file_path")
-    if cookie_path and os.path.isfile(cookie_path):
-        options["cookiefile"] = cookie_path
-
-    if extra_opts:
-        options.update(extra_opts)
-
-    return options
-
-
-def run_ydl_with_fallback(action_fn, base_extra_opts: dict | None = None):
-    """Mencoba primary client chain, lalu fallback otomatis jika terkena HTTP 403."""
-    client_chains = [
-        ["mweb", "tv", "web"],
-        ["tv_embedded", "android_vr", "web_safari"],
-    ]
-    last_error = None
-
-    for idx, clients in enumerate(client_chains):
-        opts = build_ydl_opts(extra_opts=base_extra_opts, player_clients=clients)
+def format_worker_error(exc: Exception) -> str:
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        status = exc.response.status_code
+        if status == 401:
+            return "API Key ditolak worker (401). Pastikan WORKER_API_KEY di Streamlit Secrets cocok dengan .env Ubuntu."
+        if status in (502, 530):
+            return "Cloudflare Tunnel tidak terhubung ke worker lokal. Pastikan uvicorn berjalan di port 8000 Ubuntu."
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return action_fn(ydl)
-        except Exception as exc:
-            last_error = exc
-            err_str = str(exc).lower()
-            is_403_or_bot = any(
-                token in err_str
-                for token in ("403", "forbidden", "sign in", "bot", "unavailable")
-            )
-            if is_403_or_bot and idx < len(client_chains) - 1:
-                continue
-            raise
-
-    raise last_error
+            detail = exc.response.json().get("detail", exc.response.text)
+        except Exception:
+            detail = exc.response.text
+        return f"Worker error ({status}): {detail}"
+    if isinstance(exc, requests.exceptions.RequestException):
+        return f"Gagal menghubungi worker ({exc}). Pastikan tunnel Cloudflare & worker Ubuntu sedang aktif."
+    return str(exc)
 
 
 def validate_youtube_url(url: str) -> bool:
@@ -208,12 +148,6 @@ def human_bytes(value) -> str:
         value /= 1024
 
 
-def get_video_info(url: str):
-    return run_ydl_with_fallback(
-        lambda ydl: ydl.extract_info(url, download=False)
-    )
-
-
 def show_status(placeholder, title: str, message: str, live: bool = True):
     indicator = (
         '<span class="live-dot"></span><span class="loading-dots">'
@@ -231,227 +165,79 @@ def show_status(placeholder, title: str, message: str, live: bool = True):
     )
 
 
-def find_output_file(folder: str, prefix: str):
-    files = glob.glob(os.path.join(folder, prefix + ".*"))
-    files = [
-        item for item in files
-        if os.path.isfile(item) and not item.endswith((".part", ".ytdl", ".temp"))
-    ]
-    if not files:
-        return None
-    files.sort(key=lambda item: os.path.splitext(item)[1].lower() != ".mp4")
-    return files[0]
+def get_video_info(url: str) -> dict:
+    base_url, headers = worker_config()
+    resp = requests.post(
+        f"{base_url}/info",
+        json={"url": url},
+        headers=headers,
+        timeout=45,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
-# =========================================================
-# DOWNLOAD PROGRESS CALLBACK
-# =========================================================
-def make_progress_hook(progress_bar, status_placeholder):
-    def progress_hook(data):
-        if data.get("status") != "downloading":
-            return
-
-        downloaded = data.get("downloaded_bytes", 0)
-        total = data.get("total_bytes") or data.get("total_bytes_estimate")
-        speed = data.get("speed")
-        eta = data.get("eta")
-        percent = downloaded / total if total else None
-
-        if percent is not None:
-            progress_bar.progress(max(0.0, min(float(percent), 1.0)))
-            percent_text = f"{percent * 100:.1f}%"
-        else:
-            percent_text = "Sedang mengunduh"
-
-        speed_text = f"{human_bytes(speed)}/s" if speed else "Menghitung..."
-        eta_text = f"{int(eta)} detik" if eta is not None else "Menghitung..."
-        total_text = human_bytes(total) if total else "Belum diketahui"
-
-        show_status(
-            status_placeholder,
-            "Sedang mengunduh video",
-            f"{percent_text} • {human_bytes(downloaded)} dari {total_text} • "
-            f"Kecepatan: {speed_text} • Perkiraan sisa: {eta_text}",
-        )
-    return progress_hook
-
-
-# =========================================================
-# DOWNLOAD FULL VIDEO
-# =========================================================
-def download_full_video(url, quality, output_folder, filename):
+def process_via_worker(url: str, quality: int, download_type: str, parsed_ranges: list[tuple[int, int]]):
+    base_url, headers = worker_config()
     progress_bar = st.progress(0)
     status_placeholder = st.empty()
-    show_status(status_placeholder, "Menyiapkan download", "Menghubungi YouTube dan memilih format video.")
+    show_status(status_placeholder, "Mengirim perintah ke worker Ubuntu", "Menghubungi dl-api.mas-porto.my.id...")
 
-    format_selector = (
-        f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<={quality}]+bestaudio/"
-        f"best[height<={quality}]/best"
-    )
-    extra_opts = {
-        "format": format_selector,
-        "outtmpl": os.path.join(output_folder, filename + ".%(ext)s"),
-        "merge_output_format": "mp4",
-        "progress_hooks": [make_progress_hook(progress_bar, status_placeholder)],
+    payload = {
+        "url": url,
+        "quality": quality,
+        "download_type": download_type,
+        "clips": [{"start": s, "end": e} for s, e in parsed_ranges],
     }
+    create_resp = requests.post(f"{base_url}/jobs", json=payload, headers=headers, timeout=30)
+    create_resp.raise_for_status()
+    job_id = create_resp.json()["job_id"]
 
-    run_ydl_with_fallback(
-        lambda ydl: ydl.download([url]),
-        base_extra_opts=extra_opts,
-    )
-
-    result = find_output_file(output_folder, filename)
-    if not result:
-        raise FileNotFoundError("File hasil download tidak ditemukan.")
-
-    progress_bar.progress(1.0)
-    show_status(status_placeholder, "Download berhasil", f"File siap: {os.path.basename(result)}", live=False)
-    return result
-
-
-# =========================================================
-# DOWNLOAD SOURCE VIDEO ONCE FOR CUSTOM CLIPS
-# =========================================================
-def download_source_video(url, quality, output_folder):
-    existing = find_output_file(output_folder, "temporary_source")
-    if existing:
-        return existing
-
-    progress_bar = st.progress(0)
-    status_placeholder = st.empty()
-    show_status(
-        status_placeholder,
-        "Mengunduh video sumber",
-        "Video lengkap diunduh terlebih dahulu sebelum dipotong secara lokal.",
-    )
-
-    format_selector = (
-        f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<={quality}]+bestaudio/"
-        f"best[height<={quality}]/best"
-    )
-    extra_opts = {
-        "format": format_selector,
-        "outtmpl": os.path.join(output_folder, "temporary_source.%(ext)s"),
-        "merge_output_format": "mp4",
-        "progress_hooks": [make_progress_hook(progress_bar, status_placeholder)],
-    }
-
-    run_ydl_with_fallback(
-        lambda ydl: ydl.download([url]),
-        base_extra_opts=extra_opts,
-    )
-
-    source = find_output_file(output_folder, "temporary_source")
-    if not source:
-        raise FileNotFoundError("Video sumber tidak ditemukan setelah download.")
-    return source
-
-
-# =========================================================
-# CUT LOCAL VIDEO USING FFMPEG
-# =========================================================
-def cut_local_video(source_file, start, end, output_file):
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        raise RuntimeError(
-            "FFmpeg tidak ditemukan di server. Pastikan packages.txt berisi ffmpeg "
-            "dan lakukan redeploy aplikasi."
-        )
-
-    duration = end - start
-    if duration <= 0:
-        raise ValueError("Waktu akhir harus lebih besar dari waktu awal.")
-
-    progress_bar = st.progress(0)
-    status_placeholder = st.empty()
-    show_status(
-        status_placeholder,
-        "Memotong video secara lokal",
-        f"Memproses {format_duration(start)} sampai {format_duration(end)} menggunakan FFmpeg.",
-    )
-
-    command = [
-        ffmpeg_path,
-        "-hide_banner", "-loglevel", "error", "-y",
-        "-ss", str(start),
-        "-i", source_file,
-        "-t", str(duration),
-        "-map", "0:v:0",
-        "-map", "0:a:0?",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-movflags", "+faststart",
-        "-progress", "pipe:1",
-        "-nostats",
-        output_file,
-    ]
-
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    diagnostic_lines = []
     try:
-        for line in process.stdout:
-            line = line.strip()
-            if line:
-                diagnostic_lines.append(line)
-                diagnostic_lines = diagnostic_lines[-80:]
+        while True:
+            time.sleep(1.5)
+            status_resp = requests.get(f"{base_url}/jobs/{job_id}", headers=headers, timeout=30)
+            status_resp.raise_for_status()
+            state = status_resp.json()
 
-            if line.startswith("out_time_us="):
-                try:
-                    microseconds = int(line.split("=", 1)[1])
-                    elapsed = microseconds / 1_000_000
-                    percent = min(elapsed / duration, 0.99)
-                    progress_bar.progress(max(0.0, min(percent, 1.0)))
-                    show_status(
-                        status_placeholder,
-                        "Memproses video",
-                        f"Durasi diproses: {format_duration(elapsed)} / {format_duration(duration)}",
-                    )
-                except (ValueError, ZeroDivisionError):
-                    pass
+            pct = max(0.0, min(float(state.get("progress", 0.0)), 1.0))
+            progress_bar.progress(pct)
+            show_status(
+                status_placeholder,
+                state.get("stage_title", "Memproses"),
+                state.get("stage_message", "Sedang berjalan..."),
+            )
 
-        return_code = process.wait(timeout=3600)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        raise TimeoutError("Proses pemotongan melebihi batas waktu 60 menit.")
+            if state["status"] in ("completed", "failed"):
+                break
+
+        for err in state.get("errors", []):
+            st.session_state.download_errors.append(err)
+
+        for file_meta in state.get("files", []):
+            idx = file_meta["index"]
+            fname = file_meta["filename"]
+            show_status(status_placeholder, "Mengambil file hasil", f"Mentransfer {fname} ke browser...")
+            dl_resp = requests.get(
+                f"{base_url}/jobs/{job_id}/files/{idx}",
+                headers=headers,
+                timeout=(15, 300),
+            )
+            dl_resp.raise_for_status()
+            st.session_state.downloaded_items.append({
+                "filename": fname,
+                "size": len(dl_resp.content),
+                "bytes": dl_resp.content,
+            })
+
+        if st.session_state.downloaded_items:
+            progress_bar.progress(1.0)
+            show_status(status_placeholder, "Download berhasil", "Semua file siap diputar dan disimpan.", live=False)
     finally:
-        if process.stdout:
-            process.stdout.close()
-
-    if return_code != 0:
-        details = "\n".join(diagnostic_lines[-35:])
-        raise RuntimeError(f"FFmpeg gagal memotong video (exit code {return_code}).\n{details}")
-
-    if not os.path.isfile(output_file) or os.path.getsize(output_file) == 0:
-        raise RuntimeError("FFmpeg tidak menghasilkan file potongan yang valid.")
-
-    progress_bar.progress(1.0)
-    show_status(status_placeholder, "Clip berhasil dibuat", f"File siap: {os.path.basename(output_file)}", live=False)
-    return output_file
-
-
-# =========================================================
-# MAIN DOWNLOAD FUNCTION
-# =========================================================
-def download_video(url, quality, output_folder, filename, start=None, end=None):
-    if start is None or end is None:
-        return download_full_video(url, quality, output_folder, filename)
-
-    source_file = download_source_video(url, quality, output_folder)
-    output_file = os.path.join(output_folder, filename + ".mp4")
-    return cut_local_video(source_file, start, end, output_file)
+        try:
+            requests.delete(f"{base_url}/jobs/{job_id}", headers=headers, timeout=15)
+        except Exception:
+            pass
 
 
 # =========================================================
@@ -468,45 +254,21 @@ st.divider()
 st.subheader("🔗 Link Video YouTube")
 url = st.text_input("Masukkan URL video", placeholder="https://www.youtube.com/watch?v=...")
 
-with st.expander("🛡️ Pengaturan Koneksi / Anti-403 (Opsional)", expanded=False):
-    st.caption(
-        "Jika server cloud terkena blokir IP (HTTP 403), masukkan URL Residential Proxy "
-        "atau atur RESIDENTIAL_PROXY_URL pada Streamlit Secrets."
-    )
-    proxy_input = st.text_input(
-        "Residential Proxy URL (opsional)",
-        value=st.session_state.custom_proxy,
-        placeholder="http://user:pass@host:port atau socks5://user:pass@host:port",
-        type="password",
-    )
-    st.session_state.custom_proxy = proxy_input
-
-    uploaded_cookies = st.file_uploader(
-        "Upload cookies.txt (format Netscape, opsional)",
-        type=["txt"],
-    )
-    if uploaded_cookies is not None:
-        cookie_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
-        cookie_tmp.write(uploaded_cookies.getvalue())
-        cookie_tmp.close()
-        st.session_state.cookie_file_path = cookie_tmp.name
-        st.caption("✅ File cookies.txt aktif untuk sesi ini.")
-
 if st.button("🔍 Periksa Video", use_container_width=True):
     if not validate_youtube_url(url):
         st.error("URL tidak terlihat seperti link YouTube yang valid.")
         st.session_state.video_info = None
     else:
         try:
-            with st.spinner("Mengambil informasi video..."):
+            with st.spinner("Mengambil informasi video melalui worker lokal..."):
                 info = get_video_info(url.strip())
             st.session_state.video_info = info
-            st.session_state.downloaded_files = []
+            st.session_state.downloaded_items = []
             st.session_state.download_errors = []
             st.success("Informasi video berhasil ditemukan.")
         except Exception as exc:
             st.session_state.video_info = None
-            st.error(f"Gagal mengambil informasi video: {exc}")
+            st.error(f"Gagal mengambil informasi video: {format_worker_error(exc)}")
 
 
 # =========================================================
@@ -525,7 +287,7 @@ if info:
 
     with col_info:
         st.markdown(f"### {info.get('title', 'Video YouTube')}")
-        st.write(f"**Channel:** {info.get('channel') or info.get('uploader') or 'Tidak diketahui'}")
+        st.write(f"**Channel:** {info.get('channel') or 'Tidak diketahui'}")
         st.write(f"**Durasi:** {format_duration(info.get('duration'))}")
 
     st.divider()
@@ -567,8 +329,7 @@ if info:
     st.divider()
 
     if st.button("⬇️ DOWNLOAD VIDEO", type="primary", use_container_width=True):
-        output_folder = tempfile.mkdtemp(prefix="youtube_downloader_")
-        st.session_state.downloaded_files = []
+        st.session_state.downloaded_items = []
         st.session_state.download_errors = []
         parsed_ranges = []
         validation_ok = True
@@ -591,48 +352,23 @@ if info:
                 st.error(f"Input durasi tidak valid: {exc}")
 
         if validation_ok:
-            total_jobs = 1 if download_type == "Full Video" else len(parsed_ranges)
+            try:
+                process_via_worker(
+                    url=url.strip(),
+                    quality=quality,
+                    download_type=download_type,
+                    parsed_ranges=parsed_ranges,
+                )
+            except Exception as exc:
+                st.session_state.download_errors.append(format_worker_error(exc))
 
-            for job_index in range(total_jobs):
-                if download_type == "Full Video":
-                    clip_start = clip_end = None
-                    filename = "full_video"
-                    label = "Full Video"
-                else:
-                    clip_start, clip_end = parsed_ranges[job_index]
-                    filename = f"clip_{job_index + 1:02d}"
-                    label = f"Clip {job_index + 1}"
-
-                st.markdown(f"### 🎞️ Downloading {label}")
-                try:
-                    result_path = download_video(
-                        url=url.strip(),
-                        quality=quality,
-                        output_folder=output_folder,
-                        filename=filename,
-                        start=clip_start,
-                        end=clip_end,
-                    )
-                    st.session_state.downloaded_files.append(result_path)
-                    st.success(f"✅ {label} berhasil dibuat!")
-                except Exception as exc:
-                    error_message = f"{label}: {str(exc)}"
-                    st.session_state.download_errors.append(error_message)
-                    st.error(f"❌ {label} gagal diunduh: {exc}")
-
-            for temporary_file in glob.glob(os.path.join(output_folder, "temporary_source.*")):
-                try:
-                    os.remove(temporary_file)
-                except OSError:
-                    pass
-
-            if st.session_state.downloaded_files and not st.session_state.download_errors:
+            if st.session_state.downloaded_items and not st.session_state.download_errors:
                 st.success("🎉 Semua download berhasil!")
                 st.toast("Download berhasil!", icon="✅")
                 st.balloons()
-            elif st.session_state.downloaded_files and st.session_state.download_errors:
+            elif st.session_state.downloaded_items and st.session_state.download_errors:
                 st.warning(
-                    f"{len(st.session_state.downloaded_files)} file berhasil, "
+                    f"{len(st.session_state.downloaded_items)} file berhasil, "
                     f"{len(st.session_state.download_errors)} file gagal."
                 )
             elif st.session_state.download_errors:
@@ -642,24 +378,16 @@ if info:
 # =========================================================
 # DOWNLOAD RESULTS
 # =========================================================
-if st.session_state.downloaded_files:
+if st.session_state.downloaded_items:
     st.divider()
     st.subheader("📥 Hasil Download")
 
-    for index, file_path in enumerate(st.session_state.downloaded_files, start=1):
-        if not os.path.isfile(file_path):
-            st.warning(
-                f"File {os.path.basename(file_path)} tidak lagi tersedia. Silakan download ulang."
-            )
-            continue
+    for index, item in enumerate(st.session_state.downloaded_items, start=1):
+        filename = item["filename"]
+        file_size = human_bytes(item["size"])
+        video_bytes = item["bytes"]
 
-        filename = os.path.basename(file_path)
-        file_size = human_bytes(os.path.getsize(file_path))
         st.markdown(f"**{index}. {filename}** · {file_size}")
-
-        with open(file_path, "rb") as video_file:
-            video_bytes = video_file.read()
-
         st.video(video_bytes)
         st.download_button(
             label=f"⬇️ Simpan {filename}",
