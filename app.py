@@ -63,6 +63,7 @@ for key, default in {
     "video_info": None,
     "downloaded_items": [],
     "download_errors": [],
+    "clip_count_state": 1,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -91,7 +92,7 @@ def format_worker_error(exc: Exception) -> str:
         if status == 401:
             return "API Key ditolak worker (401). Pastikan WORKER_API_KEY di Streamlit Secrets cocok dengan .env Ubuntu."
         if status in (502, 530):
-            return "Cloudflare Tunnel tidak terhubung ke worker lokal. Pastikan uvicorn berjalan di port 8000 Ubuntu."
+            return "Cloudflare Tunnel tidak terhubung ke worker lokal. Pastikan service yt-worker berjalan di Ubuntu."
         try:
             detail = exc.response.json().get("detail", exc.response.text)
         except Exception:
@@ -181,7 +182,16 @@ def process_via_worker(url: str, quality: int, download_type: str, parsed_ranges
     base_url, headers = worker_config()
     progress_bar = st.progress(0)
     status_placeholder = st.empty()
-    show_status(status_placeholder, "Mengirim perintah ke worker Ubuntu", "Menghubungi dl-api.mas-porto.my.id...")
+    info_label = (
+        "Full Video"
+        if download_type == "Full Video"
+        else f"Custom Duration ({len(parsed_ranges)} clip)"
+    )
+    show_status(
+        status_placeholder,
+        f"Mengirim perintah {info_label} ke worker Ubuntu",
+        "Menghubungi dl-api.mas-porto.my.id...",
+    )
 
     payload = {
         "url": url,
@@ -214,25 +224,40 @@ def process_via_worker(url: str, quality: int, download_type: str, parsed_ranges
         for err in state.get("errors", []):
             st.session_state.download_errors.append(err)
 
-        for file_meta in state.get("files", []):
+        files_meta = state.get("files", [])
+        for pos, file_meta in enumerate(files_meta, start=1):
             idx = file_meta["index"]
             fname = file_meta["filename"]
-            show_status(status_placeholder, "Mengambil file hasil", f"Mentransfer {fname} ke browser...")
-            dl_resp = requests.get(
-                f"{base_url}/jobs/{job_id}/files/{idx}",
-                headers=headers,
-                timeout=(15, 300),
+            show_status(
+                status_placeholder,
+                f"Mengambil file {pos}/{len(files_meta)}",
+                f"Mentransfer {fname} ke browser...",
             )
-            dl_resp.raise_for_status()
-            st.session_state.downloaded_items.append({
-                "filename": fname,
-                "size": len(dl_resp.content),
-                "bytes": dl_resp.content,
-            })
+            try:
+                dl_resp = requests.get(
+                    f"{base_url}/jobs/{job_id}/files/{idx}",
+                    headers=headers,
+                    timeout=(15, 300),
+                )
+                dl_resp.raise_for_status()
+                st.session_state.downloaded_items.append({
+                    "filename": fname,
+                    "size": len(dl_resp.content),
+                    "bytes": dl_resp.content,
+                })
+            except Exception as dl_exc:
+                st.session_state.download_errors.append(
+                    f"{fname}: gagal transfer ke browser ({format_worker_error(dl_exc)})"
+                )
 
         if st.session_state.downloaded_items:
             progress_bar.progress(1.0)
-            show_status(status_placeholder, "Download berhasil", "Semua file siap diputar dan disimpan.", live=False)
+            show_status(
+                status_placeholder,
+                "Download selesai",
+                f"{len(st.session_state.downloaded_items)} file siap diputar dan disimpan.",
+                live=False,
+            )
     finally:
         try:
             requests.delete(f"{base_url}/jobs/{job_id}", headers=headers, timeout=15)
@@ -297,12 +322,14 @@ if info:
         "Pilih jenis download",
         ["Full Video", "Custom Duration"],
         horizontal=True,
+        key="download_type_radio",
     )
     quality = st.radio(
         "Pilih kualitas video",
         [720, 1080],
         format_func=lambda value: "720p HD" if value == 720 else "1080p Full HD",
         horizontal=True,
+        key="quality_radio",
     )
 
     clip_ranges = []
@@ -310,7 +337,11 @@ if info:
         st.subheader("✂️ Atur Potongan Video")
         st.caption("Gunakan format HH:MM:SS atau MM:SS. Maksimal 10 potongan.")
         clip_count = st.number_input(
-            "Jumlah potongan video", min_value=1, max_value=10, value=1, step=1
+            "Jumlah potongan video",
+            min_value=1,
+            max_value=10,
+            step=1,
+            key="clip_count_state",
         )
 
         for index in range(int(clip_count)):
@@ -318,11 +349,15 @@ if info:
             start_col, end_col = st.columns(2)
             with start_col:
                 start_text = st.text_input(
-                    "Start (HH:MM:SS)", value="00:00:00", key=f"clip_start_{index}"
+                    "Start (HH:MM:SS)",
+                    value=st.session_state.get(f"clip_start_{index}", "00:00:00"),
+                    key=f"clip_start_{index}",
                 )
             with end_col:
                 end_text = st.text_input(
-                    "End (HH:MM:SS)", value="00:01:00", key=f"clip_end_{index}"
+                    "End (HH:MM:SS)",
+                    value=st.session_state.get(f"clip_end_{index}", "00:01:00"),
+                    key=f"clip_end_{index}",
                 )
             clip_ranges.append((start_text, end_text))
 
@@ -337,14 +372,14 @@ if info:
         if download_type == "Custom Duration":
             video_duration = info.get("duration") or 0
             try:
-                for start_text, end_text in clip_ranges:
+                for idx, (start_text, end_text) in enumerate(clip_ranges, start=1):
                     start_seconds = time_to_seconds(start_text)
                     end_seconds = time_to_seconds(end_text)
                     if end_seconds <= start_seconds:
-                        raise ValueError("Waktu selesai harus lebih besar dari waktu mulai.")
+                        raise ValueError(f"Clip {idx}: waktu selesai harus lebih besar dari waktu mulai.")
                     if video_duration and end_seconds > video_duration:
                         raise ValueError(
-                            f"Rentang {start_text}–{end_text} melebihi durasi video."
+                            f"Clip {idx}: rentang {start_text}–{end_text} melebihi durasi video."
                         )
                     parsed_ranges.append((start_seconds, end_seconds))
             except Exception as exc:
@@ -363,7 +398,7 @@ if info:
                 st.session_state.download_errors.append(format_worker_error(exc))
 
             if st.session_state.downloaded_items and not st.session_state.download_errors:
-                st.success("🎉 Semua download berhasil!")
+                st.success(f"🎉 Semua ({len(st.session_state.downloaded_items)}) file berhasil diunduh!")
                 st.toast("Download berhasil!", icon="✅")
                 st.balloons()
             elif st.session_state.downloaded_items and st.session_state.download_errors:
